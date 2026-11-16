@@ -158,7 +158,7 @@ def create_query(month, product):
         (SELECT issue_date FROM `farmers.seriatim` WHERE policy_number = f4.policy_number and set_month = f4.set_month) as issue_date,
         (SELECT issue_age FROM `farmers.seriatim` WHERE policy_number = f4.policy_number and set_month = f4.set_month) as issue_age,
         (SELECT issue_state FROM `farmers.seriatim` WHERE policy_number = f4.policy_number and set_month = f4.set_month) as issue_state,
-        IFNULL((SELECT gross_account_value*quota_share FROM `farmers.seriatim` WHERE policy_number = f4.policy_number and set_month = f4.set_month)*f4.quotashare,0) as beginning_av,
+        IFNULL((SELECT gross_account_value*quota_share FROM `farmers.seriatim` WHERE policy_number = f4.policy_number and set_month = f4.set_month),0) as beginning_av,
         0 as end_av,
         IFNULL(f4.quotashare,0) as converge_qs,
         0 as int_in_current_month,
@@ -373,7 +373,7 @@ def create_query(month, product):
         (SELECT DATE(missdt) FROM `farmers_fia.seriatim` WHERE mpolicy = f4.policy_number and set_month = f4.set_month) as issue_date,
         (SELECT mage FROM `farmers_fia.seriatim` WHERE mpolicy = f4.policy_number and set_month = f4.set_month) as issue_age,
         (SELECT missuest FROM `farmers_fia.seriatim` WHERE mpolicy = f4.policy_number and set_month = f4.set_month) as issue_state,
-        IFNULL((SELECT mcurrbal*converge_qs FROM `farmers_fia.seriatim` WHERE mpolicy = f4.policy_number and set_month = f4.set_month)*f4.quotashare,0) as beginning_av,
+        IFNULL((SELECT mcurrbal*converge_qs FROM `farmers_fia.seriatim` WHERE mpolicy = f4.policy_number and set_month = f4.set_month),0) as beginning_av,
         0 as end_av,
         IFNULL(f4.quotashare,0) as converge_qs,
         0 as int_in_current_month,
@@ -446,6 +446,136 @@ def create_query(month, product):
         '''  
     return query
 
+# ---------------------------------------------------------------------------------------------------------------
+# Pending death claims (IBNP) - added 2026-11-13 at the user's request (archive: farmers_avrf_11132026.py).
+#  1. A policy's AV goes to 0 when Farmers is notified of the death. If the claim is paid that month it is in
+#     death_claims; if not, it is on the 'Pending' tab (= <ds>.last_pending_claims). Policies newly pending this month
+#     used to be left out of the AVRF; they are now added as dropped rows with the IBNP amount as their outflow,
+#     and every row carries death_status (Death paid / Pending death (IBNP)).
+#  2. IBNP roll: last month's pending (Converge share) -> this month's, with claims paid, new claims and the interest
+#     accrued (a death claim payment is a little above the pending amount because of interest on the claim).
+# Converge share: pending = converge_claim_amount (claim x Q/S on the tab); paid = death_claims.net_amount x quotashare.
+# ---------------------------------------------------------------------------------------------------------------
+def _ds(product):
+    return "farmers" if product == "myga" else "farmers_fia"
+
+
+def _pending_sql(ds, month):
+    qs = "COALESCE(converge_qs, quota_share)" if ds == "farmers" else "converge_qs"
+    return f"""SELECT policy_number, ANY_VALUE(claim_number) claim_number, ANY_VALUE(DATE(date_of_death)) date_of_death,
+                      ANY_VALUE(DATE(reported_date)) reported_date, MAX({qs}) qs, SUM(claim_amount) claim_amount,
+                      SUM(COALESCE(converge_claim_amount, claim_amount * {qs})) ibnp
+               FROM `{ds}.last_pending_claims` WHERE CAST(set_month AS STRING) = "{month}" GROUP BY 1"""
+
+
+def pending_death_rows(set_month, product, columns):
+    """Policies active last month, not active this month, not paid as a death this month, and on this month's
+    pending list: their AV moved to IBNP. Same column layout as the AVRF query, plus pending_death_ibnp."""
+    ds, prev = _ds(product), get_previous_month(set_month)
+    ser = "`farmers.seriatim_new`" if product == "myga" else "`farmers_fia.seriatim`"
+    q = f"""
+    WITH pend AS ({_pending_sql(ds, set_month)})
+    SELECT "{set_month}" AS set_month, f2.mpolicy AS policy_number, DATE(f2.missdt) AS issue_date, f2.mage AS issue_age,
+           f2.missuest AS issue_state, IFNULL(f2.mcurrbal * f2.converge_qs, 0) AS beginning_av, 0 AS end_av,
+           IFNULL(f2.converge_qs, 0) AS converge, IFNULL(f2.int_diff * f2.converge_qs, 0) AS int_in_current_month,
+           pend.ibnp AS pending_death_ibnp
+    FROM {ser} f2 JOIN pend ON pend.policy_number = f2.mpolicy
+    WHERE f2.set_month = "{prev}" AND f2.current_status = 'Active'
+      AND f2.mpolicy NOT IN (SELECT mpolicy FROM {ser} WHERE set_month = "{set_month}" AND current_status = 'Active')
+      AND f2.mpolicy NOT IN (SELECT policy_number FROM `{ds}.death_claims` WHERE set_month = "{set_month}")"""
+    df = client.query(q).to_dataframe()
+    for c in columns:
+        if c not in df:
+            df[c] = 0
+    df["dropped_policy_check"] = 1
+    return df[columns + ["pending_death_ibnp"]]
+
+
+def ibnp_roll(set_month, product):
+    """Per policy: last month's IBNP, this month's IBNP, the claim paid this month, status and interest; and a summary."""
+    ds, prev = _ds(product), get_previous_month(set_month)
+    q = f"""
+    WITH p AS ({_pending_sql(ds, prev)}), c AS ({_pending_sql(ds, set_month)}),
+    d AS (SELECT policy_number, SUM(net_amount * quotashare) paid
+          FROM `{ds}.death_claims` WHERE set_month = "{set_month}" GROUP BY 1)
+    SELECT COALESCE(p.policy_number, c.policy_number, d.policy_number) AS policy_number,
+           COALESCE(c.claim_number, p.claim_number) AS claim_number, COALESCE(c.date_of_death, p.date_of_death) AS date_of_death,
+           COALESCE(c.reported_date, p.reported_date) AS reported_date, COALESCE(c.qs, p.qs) AS quota_share,
+           IFNULL(p.ibnp, 0) AS prior_ibnp, IFNULL(c.ibnp, 0) AS current_ibnp, IFNULL(d.paid, 0) AS paid_claim,
+           p.policy_number IS NOT NULL AS in_prior, c.policy_number IS NOT NULL AS in_current, d.policy_number IS NOT NULL AS paid
+    FROM p FULL OUTER JOIN c USING (policy_number) FULL OUTER JOIN d USING (policy_number)
+    ORDER BY 1"""
+    r = client.query(q).to_dataframe()
+
+    def status(x):
+        if x.in_prior and x.paid and not x.in_current: return "Paid - released from IBNP"
+        if x.in_prior and x.in_current: return "Still pending" + (" (partly paid)" if x.paid else "")
+        if not x.in_prior and x.in_current: return "New pending" + (" (partly paid)" if x.paid else "")
+        if x.in_prior and not x.in_current: return "Removed without payment - review"
+        return "Paid in the month, never pending"
+    r["status"] = r.apply(status, axis=1) if len(r) else pd.Series(dtype="object")
+    r["status"] = r["status"].astype(str)
+    # a claim removed without payment is usually a spousal continuation: the policy is back in force this month
+    removed = r.status.str.startswith("Removed")
+    if removed.any():
+        ser = "`farmers.seriatim_new`" if product == "myga" else "`farmers_fia.seriatim`"
+        cols = [f.name for f in client.get_table(ser.strip("`")).schema]
+        if "spousal_cont" in cols:
+            ids = "', '".join(r.loc[removed, "policy_number"])
+            back = client.query(f"""SELECT mpolicy FROM {ser} WHERE set_month = "{set_month}" AND current_status = 'Active'
+                                    AND IFNULL(spousal_cont, 0) <> 0 AND mpolicy IN ('{ids}')""").to_dataframe()
+            r.loc[removed & r.policy_number.isin(back.mpolicy), "status"] = "Removed - spousal continuation (back in force)"
+    paid_rel = r.status.eq("Paid - released from IBNP")
+    still = r.status.str.startswith("Still pending")
+    # interest: on a paid claim = payment - last month's pending; on a claim still pending = growth of the pending amount
+    r["interest"] = 0.0
+    r.loc[paid_rel, "interest"] = r.paid_claim - r.prior_ibnp
+    r.loc[still, "interest"] = r.current_ibnp - r.prior_ibnp + r.paid_claim
+    r["interest_pct_month"] = (r.interest / r.prior_ibnp).where(r.prior_ibnp > 0)
+    r["interest_pct_annual"] = r.interest_pct_month * 12
+    new = r.status.str.startswith("New pending")
+    rows = [("IBNP at end of " + prev, r.prior_ibnp.sum()),
+            ("+ new pending claims", r.loc[new, "current_ibnp"].sum()),
+            ("+ interest on claims still pending", r.loc[still, "interest"].sum()),
+            ("- released: claims paid", -r.loc[paid_rel, "prior_ibnp"].sum()),
+            ("- removed: spousal continuation, back in force", -r.loc[r.status.str.contains("spousal"), "prior_ibnp"].sum()),
+            ("- removed without payment (review)", -r.loc[r.status.eq("Removed without payment - review"), "prior_ibnp"].sum()),
+            ("- paid out of claims still pending", -r.loc[still, "paid_claim"].sum())]
+    rolled = sum(v for _, v in rows)
+    rows += [("IBNP at end of " + set_month + " (rolled)", rolled),
+             ("IBNP at end of " + set_month + " (pending list)", r.current_ibnp.sum()),
+             ("Difference (should be 0)", r.current_ibnp.sum() - rolled),
+             ("Death claims paid this month", r.paid_claim.sum()),
+             ("  interest paid over last month's pending", r.loc[paid_rel, "interest"].sum()),
+             ("  paid in the month, never pending", r.loc[r.status.str.startswith("Paid in the month"), "paid_claim"].sum())]
+    summary = pd.DataFrame(rows, columns=["item", "converge_amount"])
+    return r.drop(columns=["in_prior", "in_current", "paid"]), summary
+
+
+def _add_ibnp(result, set_month, product, columns, roll):
+    """Append the newly pending policies, add pending_death_ibnp and death_status to every row."""
+    extra = pending_death_rows(set_month, product, columns)
+    result = result.copy()
+    result["pending_death_ibnp"] = 0.0
+    result = pd.concat([result, extra], ignore_index=True) if len(extra) else result
+    pend_now = set(roll.loc[roll.current_ibnp != 0, "policy_number"])
+    pend_prior = set(roll.loc[roll.prior_ibnp != 0, "policy_number"])
+    result["death_status"] = ""
+    result.loc[result.policy_number.isin(pend_now), "death_status"] = "Pending death (IBNP)"
+    paid = result.death_claim != 0
+    result.loc[paid, "death_status"] = "Death paid"
+    # paid this month but already pending last month: the AV moved to IBNP earlier; explained in the IBNP Roll tab
+    result.loc[paid & result.policy_number.isin(pend_prior), "death_status"] = "Death paid from IBNP - see IBNP Roll"
+    return result
+
+
+def _write(result, roll, summary, path):
+    with pd.ExcelWriter(path) as xw:
+        result.to_excel(xw, sheet_name="Sheet1", index=False)       # AVRF detail (same sheet name as before)
+        summary.to_excel(xw, sheet_name="IBNP Roll Summary", index=False)
+        roll.to_excel(xw, sheet_name="IBNP Roll", index=False)
+
+
 def run_avrf_analysis(set_month, product):
 
     print(f"AVRF analysis for {product} starting for set_month {set_month}")
@@ -467,13 +597,15 @@ def run_avrf_analysis(set_month, product):
         data = [tuple(row) for row in result]  # Assuming each row is iterable
 
         avrf_result = pd.DataFrame(data, columns=columns)
+        roll, summary = ibnp_roll(set_month, 'myga')
+        avrf_result = _add_ibnp(avrf_result, set_month, 'myga', columns, roll)
 
         avrf_result['inflow'] = avrf_result['int_in_current_month']+avrf_result['beginning_av']-avrf_result['premium']
-        avrf_result['outflow'] = avrf_result.iloc[:,10:18].sum(axis=1)
+        avrf_result['outflow'] = avrf_result.iloc[:,10:18].sum(axis=1) + avrf_result['pending_death_ibnp']
         avrf_result['exp_av'] = avrf_result['inflow']-avrf_result['outflow']
         avrf_result['diff'] = avrf_result['end_av']-avrf_result['exp_av']
 
-        avrf_result.to_excel('Query Results/AVRF/Farmers_AVRF_'+str(set_month)+'.xlsx', index=False)
+        _write(avrf_result, roll, summary, 'Query Results/AVRF/Farmers_AVRF_'+str(set_month)+'.xlsx')
         print('exported AVRF result')
     elif product =='fia':
 
@@ -487,11 +619,13 @@ def run_avrf_analysis(set_month, product):
 
     
         fia_avrf_result = pd.DataFrame(data, columns=columns)
+        roll, summary = ibnp_roll(set_month, 'fia')
+        fia_avrf_result = _add_ibnp(fia_avrf_result, set_month, 'fia', columns, roll)
 
         fia_avrf_result['inflow'] = fia_avrf_result['int_in_current_month']+fia_avrf_result['beginning_av']-fia_avrf_result['premium']
-        fia_avrf_result['outflow'] = fia_avrf_result.iloc[:,10:16].sum(axis=1)
+        fia_avrf_result['outflow'] = fia_avrf_result.iloc[:,10:16].sum(axis=1) + fia_avrf_result['pending_death_ibnp']
         fia_avrf_result['exp_av'] = fia_avrf_result['inflow']-fia_avrf_result['outflow']
         fia_avrf_result['diff'] = fia_avrf_result['end_av']-fia_avrf_result['exp_av']
 
-        fia_avrf_result.to_excel('Query Results/AVRF/Farmers_FIA_AVRF_'+str(set_month)+'.xlsx', index=False)
+        _write(fia_avrf_result, roll, summary, 'Query Results/AVRF/Farmers_FIA_AVRF_'+str(set_month)+'.xlsx')
         print('exported AVRF result')
