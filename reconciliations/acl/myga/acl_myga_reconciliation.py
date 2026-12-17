@@ -1,9 +1,10 @@
+import os
 import pandas as pd
 from datetime import datetime
 from google.cloud import bigquery
 from dateutil.relativedelta import relativedelta
 
-CREDS = '../../converge-database-0331482f2ee5.json'
+CREDS = os.environ['GOOGLE_APPLICATION_CREDENTIALS']
 
 client = bigquery.Client.from_service_account_json(json_credentials_path=CREDS)
 

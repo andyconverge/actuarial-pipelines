@@ -8,7 +8,7 @@ from google.oauth2 import service_account
 from google.cloud import bigquery
 
 
-CREDS = '../converge-database-0331482f2ee5.json'
+CREDS = os.environ['GOOGLE_APPLICATION_CREDENTIALS']
 
 client = bigquery.Client.from_service_account_json(json_credentials_path=CREDS)
 

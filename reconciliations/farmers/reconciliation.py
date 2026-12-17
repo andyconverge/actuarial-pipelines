@@ -1,10 +1,11 @@
+import os
 import pandas as pd
 from datetime import datetime
 from google.cloud import bigquery
 from dateutil.relativedelta import relativedelta
 
 
-CREDS = '../converge-database-0331482f2ee5.json'
+CREDS = os.environ['GOOGLE_APPLICATION_CREDENTIALS']
 client = bigquery.Client.from_service_account_json(json_credentials_path=CREDS)
 result_df = pd.DataFrame()
 def withdrawals(set_month, withdrawal_type, product):
@@ -104,6 +105,26 @@ def admin_expense(product, set_month):
     result_df = pd.concat([result_df, pd.DataFrame([result_row])], ignore_index=True)
 
 
+#Maintenance expense per treaty: QS x $60 (MYGA) / $80 (FIA) per annum per active policy, paid monthly, +2% each Jan 1.
+def maintenance_expense(product, set_month):
+    global result_df
+    if product == 'farmers_fia':
+        table_name = 'seriatim'
+        rate = 80
+    else:
+        table_name = 'seriatim_new'
+        rate = 60
+    query = f'''select SUM(converge_qs*{rate}/12)*POW(1.02, {int(set_month[:4])}-2023) as total from `{product}.{table_name}`
+                WHERE set_month ='{set_month}' AND current_status ='Active' '''
+    print(query)
+    job = client.query(query)
+    row = next(job.result(), None)
+    total_value = row.total if row and row.total is not None else 0
+    result_row = {"product": product, "fieldname": "maintenance_expense", "total": total_value}
+    result_df = pd.concat([result_df, pd.DataFrame([result_row])], ignore_index=True)
+    print(result_row)
+
+
 def calc_expense(set_month):
     global result_df
     query = f"""
@@ -186,6 +207,10 @@ def run_reconciliation(set_month, product_filter=None):
 
     for product in products:
         admin_expense(product, set_month)
+
+    for product in products:
+        maintenance_expense(product, set_month)
+        print('-----------------------------------------------')
 
     for product in products:
         calc_cede(set_month, product)

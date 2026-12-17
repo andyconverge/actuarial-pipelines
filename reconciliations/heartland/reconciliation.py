@@ -1,10 +1,11 @@
+import os
 import pandas as pd
 from datetime import datetime
 from google.cloud import bigquery
 from dateutil.relativedelta import relativedelta
 
 
-CREDS = '../converge-database-0331482f2ee5.json'
+CREDS = os.environ['GOOGLE_APPLICATION_CREDENTIALS']
 client = bigquery.Client.from_service_account_json(json_credentials_path=CREDS)
 
 def query_function(set_month, plangroup, tablename, fieldname, withdrawal_type):
@@ -43,6 +44,7 @@ def expenses(set_month, plangroup, expense_type):
         SELECT (count(*)*(120/12)*POWER(1.02, ({set_month[:4]}-2023))) as admin_expense_{plangroup}
         FROM `heartland.seriatim`
         WHERE set_month = "{set_month}" AND plangroup = "{plangroup}"
+        AND eom_fund_value > 0
         '''
     job = client.query(query)
     for j in job.result():

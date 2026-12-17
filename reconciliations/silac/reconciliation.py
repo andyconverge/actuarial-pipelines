@@ -9,7 +9,7 @@ from google.cloud import bigquery
 from dateutil.relativedelta import relativedelta
 
 #credentials and client setup
-CREDS = '../converge-database-0331482f2ee5.json'
+CREDS = os.environ['GOOGLE_APPLICATION_CREDENTIALS']
 # Initialize an empty results DataFrame to collect reconciliation rows
 result_df = pd.DataFrame(columns=['product', 'fieldname', 'total'])
 client = bigquery.Client.from_service_account_json(json_credentials_path=CREDS)
