@@ -84,7 +84,7 @@ import pandas as pd
 from dateutil.relativedelta import relativedelta
 from google.cloud import bigquery
 
-CREDS = '../converge-database-0331482f2ee5.json'
+CREDS = os.environ['GOOGLE_APPLICATION_CREDENTIALS']
 
 # (bigquery table, output column) for every withdrawal source.
 # Add a non-renewal table here if ACL exposes one - that alone would move

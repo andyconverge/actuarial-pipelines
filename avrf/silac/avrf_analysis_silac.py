@@ -1,3 +1,4 @@
+import os
 import pandas as pd
 from datetime import datetime
 from google.cloud import bigquery
@@ -444,7 +445,7 @@ def create_query(set_month, product):
 def run_avrf_analysis(set_month, product):
     print('check set_month value:', set_month)
 
-    CREDS = '../../converge-database-0331482f2ee5.json'
+    CREDS = os.environ['GOOGLE_APPLICATION_CREDENTIALS']
 
     # Initialize BigQuery client using the credentials dictionary
     client = bigquery.Client.from_service_account_info(CREDS)

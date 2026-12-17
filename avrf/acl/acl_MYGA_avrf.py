@@ -107,7 +107,7 @@ import pandas as pd
 from dateutil.relativedelta import relativedelta
 from google.cloud import bigquery
 
-CREDS = '../converge-database-0331482f2ee5.json'
+CREDS = os.environ['GOOGLE_APPLICATION_CREDENTIALS']
 
 # Differences below this are float64 noise from the quota-share
 # multiplications, not reconciling items.
