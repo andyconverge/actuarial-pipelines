@@ -3,7 +3,7 @@ from datetime import datetime
 from google.cloud import bigquery
 from dateutil.relativedelta import relativedelta
 
-CREDS = '../converge-database-0331482f2ee5.json'
+CREDS = os.environ['GOOGLE_APPLICATION_CREDENTIALS']
 client = bigquery.Client.from_service_account_json(json_credentials_path=CREDS)
 
 def get_previous_month(set_month):
@@ -569,18 +569,124 @@ def _add_ibnp(result, set_month, product, columns, roll):
     return result
 
 
-def _write(result, roll, summary, path):
+# ---------------------------------------------------------------------------------------------------------------
+# IBNP tab checks - added 2026-12-10 at the user's request (archive: farmers_avrf_12102026.py).
+# The IBNP roll above starts from our own copy of last month's Pending tab, so its beginning always equals last
+# month's ending. Farmers' own IBNP roll (IBNP tab of 'AV Roll Forward YYYY-MM*.xlsx' in 01_Received, read only)
+# was never compared. Checks, by plan and total, gross and Converge share:
+#  1. Farmers' beginning IBNP this month vs Farmers' ending IBNP last month (Shidan, 2026-12-10).
+#  2. Farmers' ending IBNP (Converge total) vs this month's Pending tab (<ds>.last_pending_claims).
+#  3. Farmers' own check: rolled ending vs the line under it (their pending listing).
+#  4. Policies with more than one claim row on the Pending tab (e.g. 23983F in 202609-202610, counted twice).
+# Any |difference| > 0.05 is flagged REVIEW.
+# ---------------------------------------------------------------------------------------------------------------
+SETTLE_ROOT = r"I:\New Structure\Actuarial New\Settlements"
+
+
+def _ibnp_tab(month):
+    """Read Farmers' IBNP tab for a month -> {(basis, product, plan): {'begin','end','listing'}}; None if no file/tab."""
+    import glob, os, openpyxl
+    folder = os.path.join(SETTLE_ROOT, month[:4], month, "Farmers", "01_Received")
+    files = sorted(glob.glob(os.path.join(folder, f"AV Roll Forward {month[:4]}-{month[4:]}*.xlsx")))
+    if not files:
+        return None
+    wb = openpyxl.load_workbook(files[-1], read_only=True, data_only=True)
+    if "IBNP" not in wb.sheetnames:
+        wb.close()
+        return None
+    rows = [list(r) for r in wb["IBNP"].iter_rows(max_col=25, values_only=True)]
+    wb.close()
+    out, basis, plans, last = {}, None, None, None
+    for r in rows:
+        r = r + [None] * (25 - len(r))
+        if r[3] in ("Gross", "Ceded"):
+            basis, plans = ("Gross" if r[3] == "Gross" else "Converge"), None
+            continue
+        if basis and plans is None and any(isinstance(v, str) and v.strip() == "Total" for v in r):
+            plans, prod = {}, "MYGA"
+            for i, v in enumerate(r):
+                if isinstance(v, str) and v.strip():
+                    plans[i] = (prod, v.strip())
+                    if v.strip() == "Total":
+                        prod = "FIA"
+            continue
+        if not plans:
+            continue
+        if not any(isinstance(v, (int, float)) for v in r[3:]):
+            continue                              # blank spacer row
+        label = str(r[2] or "").strip()
+        key = {"Values at the Beginning of the Month": "begin", "Values at the End of the Month": "end"}.get(label)
+        if key is None and label == "" and last == "end":
+            key = "listing"                       # unlabeled line right under the ending = Farmers' listing check
+        if key:
+            for i, (prod, plan) in plans.items():
+                out.setdefault((basis, prod, plan), {})[key] = float(r[i] or 0)
+            last = key
+        elif label:
+            last = None
+    return out
+
+
+def ibnp_tab_check(set_month, product, roll):
+    prod = "MYGA" if product == "myga" else "FIA"
+    ds, prev = _ds(product), get_previous_month(set_month)
+    cur, pri = _ibnp_tab(set_month), _ibnp_tab(prev)
+    rows = []
+
+    def add(check, basis, plan, farmers, other, other_label):
+        d = None if farmers is None or other is None else round(other - farmers, 2)
+        rows.append({"check": check, "basis": basis, "plan": plan, "farmers_value": farmers, "compared_to": other_label,
+                     "compared_value": other, "difference": d,
+                     "flag": "n/a" if d is None else ("REVIEW" if abs(d) > 0.05 else "ok")})
+
+    if cur is None:
+        add("IBNP tab not found for " + set_month, "", "", None, None, "")
+    else:
+        keys = [k for k in cur if k[1] == prod]
+        for basis, _, plan in keys:
+            v = cur[(basis, prod, plan)]
+            p = (pri or {}).get((basis, prod, plan), {})
+            add(f"1. Beginning {set_month} vs ending {prev} (IBNP tab)", basis, plan, v.get("begin"), p.get("end"),
+                f"Farmers ending {prev}" if pri else f"no IBNP tab for {prev}")
+        tot = cur.get(("Converge", prod, "Total"), {})
+        add(f"2. Ending {set_month} vs Pending tab", "Converge", "Total", tot.get("end"),
+            round(float(roll.current_ibnp.sum()), 6), "Pending tab (last_pending_claims)")
+        for basis, _, plan in keys:
+            v = cur[(basis, prod, plan)]
+            if "listing" in v:
+                add(f"3. Farmers self-check {set_month}: rolled ending vs listing", basis, plan, v.get("end"),
+                    v.get("listing"), "Farmers listing line")
+    dup = client.query(f"""SELECT policy_number, COUNT(*) n_rows, COUNT(DISTINCT claim_number) n_claims,
+                                  SUM(claim_amount) claim_amount
+                           FROM `{ds}.last_pending_claims` WHERE CAST(set_month AS STRING) = "{set_month}"
+                           GROUP BY 1 HAVING COUNT(*) > 1 ORDER BY 1""").to_dataframe()
+    for x in dup.itertuples():
+        rows.append({"check": f"4. Policy on Pending tab more than once ({set_month})", "basis": "Gross",
+                     "plan": x.policy_number, "farmers_value": float(x.claim_amount), "compared_to":
+                     f"{x.n_rows} rows / {x.n_claims} claim numbers - confirm not a duplicate",
+                     "compared_value": None, "difference": None, "flag": "REVIEW"})
+    out = pd.DataFrame(rows)
+    flagged = out[out.flag.eq("REVIEW")]
+    print(f"IBNP tab check {prod} {set_month}: {len(flagged)} item(s) to review")
+    if len(flagged):
+        print(flagged[["check", "basis", "plan", "difference"]].to_string(index=False))
+    return out
+
+
+def _write(result, roll, summary, path, tab_check=None):
     with pd.ExcelWriter(path) as xw:
         result.to_excel(xw, sheet_name="Sheet1", index=False)       # AVRF detail (same sheet name as before)
         summary.to_excel(xw, sheet_name="IBNP Roll Summary", index=False)
         roll.to_excel(xw, sheet_name="IBNP Roll", index=False)
+        if tab_check is not None:
+            tab_check.to_excel(xw, sheet_name="IBNP Tab Check", index=False)
 
 
 def run_avrf_analysis(set_month, product):
 
     print(f"AVRF analysis for {product} starting for set_month {set_month}")
 
-    CREDS = '../../converge-database-0331482f2ee5.json'
+    CREDS = os.environ['GOOGLE_APPLICATION_CREDENTIALS']
     client = bigquery.Client.from_service_account_json(
         json_credentials_path=CREDS)
     columns = ['set_month', 'policy_number', 'issue_date', 'issue_age', 'issue_state', 
@@ -600,12 +706,22 @@ def run_avrf_analysis(set_month, product):
         roll, summary = ibnp_roll(set_month, 'myga')
         avrf_result = _add_ibnp(avrf_result, set_month, 'myga', columns, roll)
 
-        avrf_result['inflow'] = avrf_result['int_in_current_month']+avrf_result['beginning_av']-avrf_result['premium']
-        avrf_result['outflow'] = avrf_result.iloc[:,10:18].sum(axis=1) + avrf_result['pending_death_ibnp']
+        # 2026-12-08, user rules (archive farmers_avrf_12082026.py):
+        # 1) dropped (surrendered) rows come from the PRIOR month's seriatim row, so int_in_current_month there is the
+        #    prior month's interest, already inside beginning_av (= prior EOP AV) - not added again. Death / pending-death
+        #    rows are left as before. What remains is the partial interest credited in the month up to the surrender date.
+        # 2) MVA and surrender charge are already inside the gross withdrawal amount - they reduce the payment, not the AV,
+        #    so they are not an extra outflow (outflow = RMD .. death claim, columns 10:16, same as FIA).
+        surr_drop = ((avrf_result['dropped_policy_check'] == 1) & (avrf_result['death_claim'] == 0)
+                     & (avrf_result['pending_death_ibnp'] == 0))
+        avrf_result['inflow'] = (avrf_result['int_in_current_month'].where(~surr_drop, 0)
+                                 + avrf_result['beginning_av'] - avrf_result['premium'])
+        avrf_result['outflow'] = avrf_result.iloc[:,10:16].sum(axis=1) + avrf_result['pending_death_ibnp']
         avrf_result['exp_av'] = avrf_result['inflow']-avrf_result['outflow']
         avrf_result['diff'] = avrf_result['end_av']-avrf_result['exp_av']
 
-        _write(avrf_result, roll, summary, 'Query Results/AVRF/Farmers_AVRF_'+str(set_month)+'.xlsx')
+        _write(avrf_result, roll, summary, 'Query Results/AVRF/Farmers_AVRF_'+str(set_month)+'.xlsx',
+               ibnp_tab_check(set_month, 'myga', roll))
         print('exported AVRF result')
     elif product =='fia':
 
@@ -627,5 +743,6 @@ def run_avrf_analysis(set_month, product):
         fia_avrf_result['exp_av'] = fia_avrf_result['inflow']-fia_avrf_result['outflow']
         fia_avrf_result['diff'] = fia_avrf_result['end_av']-fia_avrf_result['exp_av']
 
-        _write(fia_avrf_result, roll, summary, 'Query Results/AVRF/Farmers_FIA_AVRF_'+str(set_month)+'.xlsx')
+        _write(fia_avrf_result, roll, summary, 'Query Results/AVRF/Farmers_FIA_AVRF_'+str(set_month)+'.xlsx',
+               ibnp_tab_check(set_month, 'fia', roll))
         print('exported AVRF result')
