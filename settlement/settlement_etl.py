@@ -70,7 +70,7 @@ log = logging.getLogger("settlement")
 PROJECT = "converge-database"
 DATASET = "kskj"
 TABLE = "settlement"
-CREDS = "../converge-database-0331482f2ee5.json"
+CREDS = os.environ['GOOGLE_APPLICATION_CREDENTIALS']
 
 CEDENT = "KSKJ"
 TREATY = "MYGA"
