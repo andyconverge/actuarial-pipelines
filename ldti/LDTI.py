@@ -1,9 +1,10 @@
+import os
 import pandas as pd
 from datetime import datetime
 from google.cloud import bigquery
 
 
-CREDS = '../converge-database-0331482f2ee5.json'
+CREDS = os.environ['GOOGLE_APPLICATION_CREDENTIALS']
 client = bigquery.Client.from_service_account_json(json_credentials_path=CREDS)
 
 
@@ -473,8 +474,26 @@ def av_query_adjust(client_name):
 
         
     """
+    # KSKJ - treaty quota share (Treaty_Terms_Repository Quota_Share tab, by issue date), fixed 2026-11-16
+    # (was eom_fund_value * 0.95; archive LDTI_11162026.py):
+    #   issued from 2026-10-01: terms 3,4 = 0%; terms 7-10 = 90%;   everything else (incl. terms 5,6) = 50%
+    kskj_av = """
+        SELECT
+            set_month,
+            term,
+            COUNT(policy_number) AS ct,
+            SUM(eom_fund_value * CASE
+                WHEN DATE(issue_date) >= '2026-10-01' AND CAST(term AS INT64) IN (3, 4) THEN 0
+                WHEN DATE(issue_date) >= '2026-10-01' AND CAST(term AS INT64) BETWEEN 7 AND 10 THEN 0.9
+                ELSE 0.5 END) AS net_fund_value
+        FROM `kskj.seriatim`
+        GROUP BY set_month, term
+        ORDER BY set_month, term;
+    """
     # Correct conditional return
-    if client_name in ["kskj", "heartland"]:
+    if client_name == "kskj":
+        return kskj_av
+    elif client_name == "heartland":
         return av_query
     elif client_name == "acl_myga":
         return acl_myga
@@ -484,6 +503,55 @@ def av_query_adjust(client_name):
         return farmers_fia
     else:
         raise ValueError(f"Unknown client_name: {client_name}")
+
+
+def denali_teton_count_query(policy_type):
+    """
+    In-force count + new issued by set_month x report_year.
+    policy_type: 'D%' for Denali, 'T%' for Teton.
+    report_year = year of first appearance in seriatim_values (not reported_date).
+    set_month range: > 202604 up to max available in source.
+    """
+    return f"""
+        WITH first_appearance AS (
+            SELECT
+                policynumber,
+                MIN(set_month) AS first_set_month
+            FROM `converge-database.denali.seriatim_values`
+            WHERE policynumber LIKE '{policy_type}'
+            GROUP BY policynumber
+        ),
+        inforce_list AS (
+            SELECT
+                sv.set_month,
+                LEFT(f.first_set_month, 4)      AS report_year,
+                COUNT(DISTINCT sv.policynumber)  AS ct_inforce
+            FROM `converge-database.denali.seriatim_values` sv
+            LEFT JOIN first_appearance f ON sv.policynumber = f.policynumber
+            WHERE sv.policynumber LIKE '{policy_type}'
+              AND SAFE_CAST(sv.totalpolicyav AS FLOAT64) > 0
+              AND sv.set_month > '202604'
+            GROUP BY sv.set_month, report_year
+        ),
+        new_issued AS (
+            SELECT
+                first_set_month              AS set_month,
+                LEFT(first_set_month, 4)     AS report_year,
+                COUNT(policynumber)          AS new_issued_policies
+            FROM first_appearance
+            GROUP BY first_set_month, report_year
+        )
+
+        SELECT
+            i.set_month,
+            CAST(i.report_year AS INT64)        AS report_year,
+            i.ct_inforce,
+            COALESCE(n.new_issued_policies, 0)  AS new_issued_policies
+        FROM inforce_list i
+        LEFT JOIN new_issued n
+            ON n.set_month = i.set_month AND n.report_year = i.report_year
+        ORDER BY i.set_month, i.report_year
+    """
 
 
 def main_query_run(client):
@@ -583,6 +651,15 @@ def main_query_run(client):
             product="myga"
         )
         print('Farmers FIA done')
+    elif client == 'Denali Teton FIA':
+        print('Starting Denali/Teton FIA LDTI')
+        for policy_type, label in [('D%', 'Denali'), ('T%', 'Teton')]:
+            print(f'  Running {label}...')
+            query = denali_teton_count_query(policy_type)
+            df = run_query(query, new_pol_columns)
+            export_to_result(f"Query Results/LDTI/denali_teton_fia_{label.lower()}_ldti", df)
+            print(f'  {label} done')
+        print('Denali/Teton FIA LDTI Finished')
 
 #This part is not done. I need to add Account Value calculation on a separate sheet. 
 #ADD ACCOUNT VALUE RUN AS WELL and add rest of the clients. If case statement. 
